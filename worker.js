@@ -23,7 +23,7 @@ async function send(endpoint, secret) {
     text(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: SITE }));
   const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(data));
   const pub = b64u([4, ...unb64u(jwk.x), ...unb64u(jwk.y)]);
-  return fetch(endpoint, { method: 'POST', headers: { Authorization: `vapid t=${data}.${b64u(sig)}, k=${pub}`, TTL: '3600', Urgency: 'high' } });
+  return fetch(endpoint, { method: 'POST', headers: { Authorization: `vapid t=${data}.${b64u(sig)}, k=${pub}`, TTL: '86400', Urgency: 'high' } });
 }
 
 export default {
