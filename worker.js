@@ -1,8 +1,11 @@
-// Serveur d'envoi des notifications (essai). À coller dans un Worker Cloudflare.
-// Secret requis : VAPID_KEY (contenu de cle-secrete.txt). Aucune donnée n'est enregistrée ici.
+// Serveur d'envoi des notifications (Worker Cloudflare).
+// Secret requis : VAPID_KEY (contenu de cle-secrete.txt). Stockage KV « KV » : seulement pour le rappel quotidien
+// (adresse de notification, clés de chiffrement du téléphone, dernier jour fait, série).
 const SITE = 'https://simsim-1705.github.io';
 const HOSTS = ['fcm.googleapis.com', 'push.apple.com', 'push.services.mozilla.com', 'notify.windows.com'];
 const DELAY = 15000;
+const MAX_SUBS = 40;
+const REMIND_HOUR = 20;
 
 const b64u = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
@@ -15,29 +18,102 @@ function allowed(endpoint) {
   } catch (e) { return false; }
 }
 
-// Notification sans contenu, signée avec la clé VAPID.
-async function send(endpoint, secret) {
+const utf8 = s => new TextEncoder().encode(s);
+const concat = (...parts) => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let i = 0; for (const p of parts) { out.set(p, i); i += p.length; } return out; };
+async function hkdf(salt, ikm, info, length) {
+  const k = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, k, length * 8));
+}
+// Chiffrement du contenu d'une notification (RFC 8291, aes128gcm).
+async function encrypt(message, keys) {
+  const ua = unb64u(keys.p256dh), auth = unb64u(keys.auth);
+  const mine = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const as = new Uint8Array(await crypto.subtle.exportKey('raw', mine.publicKey));
+  const theirs = await crypto.subtle.importKey('raw', ua, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: theirs }, mine.privateKey, 256));
+  const ikm = await hkdf(auth, shared, concat(utf8('WebPush: info\0'), ua, as), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await crypto.subtle.importKey('raw', await hkdf(salt, ikm, utf8('Content-Encoding: aes128gcm\0'), 16), 'AES-GCM', false, ['encrypt']);
+  const iv = await hkdf(salt, ikm, utf8('Content-Encoding: nonce\0'), 12);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cek, concat(utf8(message), new Uint8Array([2]))));
+  return concat(salt, new Uint8Array([0, 0, 16, 0, as.length]), as, cipher);
+}
+
+// Notification signée avec la clé VAPID, vide ou avec un texte chiffré.
+async function send(endpoint, secret, payload, ttl = 86400) {
   const jwk = JSON.parse(secret);
   const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
   const data = text(JSON.stringify({ typ: 'JWT', alg: 'ES256' })) + '.' +
     text(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: SITE }));
   const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(data));
   const pub = b64u([4, ...unb64u(jwk.x), ...unb64u(jwk.y)]);
-  return fetch(endpoint, { method: 'POST', headers: { Authorization: `vapid t=${data}.${b64u(sig)}, k=${pub}`, TTL: '86400', Urgency: 'high' } });
+  const headers = { Authorization: `vapid t=${data}.${b64u(sig)}, k=${pub}`, TTL: String(ttl), Urgency: 'high' };
+  if (payload) { headers['Content-Encoding'] = 'aes128gcm'; headers['Content-Type'] = 'application/octet-stream'; }
+  return fetch(endpoint, { method: 'POST', headers, body: payload });
+}
+
+function paris(date) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
+    .formatToParts(date).map(x => [x.type, x.value]));
+  return { day: `${p.year}-${p.month}-${p.day}`, hour: +p.hour };
+}
+const dayBefore = day => new Date(Date.parse(day + 'T12:00:00Z') - 86400000).toISOString().slice(0, 10);
+const reminderText = (s, today) => s.streak > 0 && s.last === dayBefore(today)
+  ? `Votre série de ${s.streak} jour${s.streak > 1 ? 's' : ''} s'arrête à minuit.`
+  : "L'énigme du jour vous attend.";
+const subKey = async endpoint => 'sub:' + b64u(await crypto.subtle.digest('SHA-256', utf8(endpoint)));
+const isDay = v => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v);
+function record(body) {
+  const k = body.keys || {};
+  if (!/^[A-Za-z0-9_-]{80,100}$/.test(k.p256dh || '') || !/^[A-Za-z0-9_-]{16,30}$/.test(k.auth || '')) return null;
+  return { endpoint: body.endpoint, keys: { p256dh: k.p256dh, auth: k.auth }, done: isDay(body.done) ? body.done : '', last: isDay(body.last) ? body.last : '', streak: Math.min(99999, Math.max(0, body.streak | 0)) };
+}
+
+async function remind(env, now) {
+  const { day, hour } = paris(now);
+  if (hour !== REMIND_HOUR || !env.KV || !env.VAPID_KEY) return;
+  const { keys } = await env.KV.list({ prefix: 'sub:', limit: MAX_SUBS });
+  for (const { name } of keys) {
+    try {
+      const s = JSON.parse(await env.KV.get(name));
+      if (!s || s.done === day) continue;
+      // Gardée trois heures au plus : un rappel reçu le lendemain n'aurait pas de sens.
+      const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(reminderText(s, day), s.keys), 10800);
+      if (r.status === 404 || r.status === 410) await env.KV.delete(name);
+    } catch (e) { console.log('rappel non envoyé', String(e)); }
+  }
 }
 
 export default {
+  // Deux passages par jour (18 h et 19 h UTC) : seul celui qui tombe à 20 h à Paris envoie, été comme hiver.
+  async scheduled(event, env, ctx) { ctx.waitUntil(remind(env, new Date(event.scheduledTime))); },
   async fetch(req, env, ctx) {
     const origin = req.headers.get('Origin') || '';
     const cors = { 'Access-Control-Allow-Origin': SITE, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' };
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...cors } });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY });
+    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV });
     if (req.method !== 'POST' || origin !== SITE) return reply(403, { error: 'refusé' });
     let body; try { body = await req.json(); } catch (e) { return reply(400, { error: 'demande illisible' }); }
     if (!body || !allowed(body.endpoint)) return reply(400, { error: 'adresse de notification refusée' });
     if (!env.VAPID_KEY) return reply(500, { error: 'secret VAPID_KEY absent' });
     try {
+      if (body.action) {
+        if (!env.KV) return reply(503, { error: 'rappel non configuré' });
+        const key = await subKey(body.endpoint);
+        if (body.action === 'unremind') { await env.KV.delete(key); return reply(200, { ok: true }); }
+        const s = record(body);
+        if (!s) return reply(400, { error: 'demande incomplète' });
+        if (body.action === 'remindNow') {
+          const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(reminderText(s, paris(new Date()).day), s.keys), 3600);
+          return reply(200, { ok: r.ok, status: r.status });
+        }
+        if (body.action !== 'remind') return reply(400, { error: 'demande inconnue' });
+        const old = await env.KV.get(key), value = JSON.stringify(s);
+        if (old === null && (await env.KV.list({ prefix: 'sub:', limit: MAX_SUBS })).keys.length >= MAX_SUBS) return reply(429, { error: 'trop d\'abonnés' });
+        if (old !== value) await env.KV.put(key, value);
+        return reply(200, { ok: true });
+      }
       if (body.later) {
         ctx.waitUntil(new Promise(r => setTimeout(r, DELAY)).then(() => send(body.endpoint, env.VAPID_KEY)));
         return reply(200, { ok: true });

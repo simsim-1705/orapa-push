@@ -2,3 +2,12 @@ name = "orapa-push"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+
+# Stockage des rappels quotidiens
+[[kv_namespaces]]
+binding = "KV"
+id = "dc86d8077e3f455cbcdc01553cee00eb"
+
+# 18 h et 19 h UTC : le serveur n'envoie qu'à 20 h, heure de Paris
+[triggers]
+crons = ["0 18,19 * * *"]
