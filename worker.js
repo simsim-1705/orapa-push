@@ -1,6 +1,7 @@
 // Serveur d'envoi des notifications (Worker Cloudflare).
 // Secret requis : VAPID_KEY (contenu de cle-secrete.txt). Stockage KV « KV » : seulement pour le rappel quotidien
-// (adresse de notification, clés de chiffrement du téléphone, dernier jour fait, série).
+// (adresse de notification, clés de chiffrement du téléphone, dernier jour fait, série), et blocs chiffrés
+// sur le téléphone pour le duel du jour (8 jours) et le changement de téléphone (24 heures).
 const SITE = 'https://simsim-1705.github.io';
 const HOSTS = ['fcm.googleapis.com', 'push.apple.com', 'push.services.mozilla.com', 'notify.windows.com'];
 const DELAY = 15000;
@@ -84,6 +85,30 @@ async function remind(env, now) {
   }
 }
 
+// Duel du jour et changement de téléphone : le serveur ne voit que des blocs chiffrés sous un identifiant secret.
+const isId = v => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
+const isBlob = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && /^[A-Za-z0-9_-]+$/.test(v);
+async function exchange(env, body, reply) {
+  const { action, id, day, who, data } = body;
+  if (!env.KV) return reply(503, { error: 'stockage non configuré' });
+  if (!isId(id)) return reply(400, { error: 'demande incomplète' });
+  if (action === 'duelPut' || action === 'duelGet') {
+    if (!isDay(day) || (who !== 'a' && who !== 'b')) return reply(400, { error: 'demande incomplète' });
+    const key = `duel:${id}:${day}:${who}`;
+    if (action === 'duelGet') return reply(200, { ok: true, data: await env.KV.get(key) });
+    if (!isBlob(data, 600)) return reply(400, { error: 'contenu refusé' });
+    if (await env.KV.get(key) === null) await env.KV.put(key, data, { expirationTtl: 8 * 86400 });
+    return reply(200, { ok: true });
+  }
+  const key = 'move:' + id;
+  if (action === 'moveGet') return reply(200, { ok: true, data: await env.KV.get(key) });
+  if (action === 'moveDel') { await env.KV.delete(key); return reply(200, { ok: true }); }
+  if (!isBlob(data, 400000)) return reply(400, { error: 'contenu trop gros ou refusé' });
+  await env.KV.put(key, data, { expirationTtl: 86400 });
+  return reply(200, { ok: true });
+}
+const EXCHANGES = ['duelPut', 'duelGet', 'movePut', 'moveGet', 'moveDel'];
+
 export default {
   // Deux passages par jour (18 h et 19 h UTC) : seul celui qui tombe à 20 h à Paris envoie, été comme hiver.
   async scheduled(event, env, ctx) { ctx.waitUntil(remind(env, new Date(event.scheduledTime))); },
@@ -92,9 +117,12 @@ export default {
     const cors = { 'Access-Control-Allow-Origin': SITE, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' };
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...cors } });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV });
+    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV, partage: !!env.KV });
     if (req.method !== 'POST' || origin !== SITE) return reply(403, { error: 'refusé' });
     let body; try { body = await req.json(); } catch (e) { return reply(400, { error: 'demande illisible' }); }
+    if (body && EXCHANGES.includes(body.action)) {
+      try { return await exchange(env, body, reply); } catch (e) { return reply(500, { error: 'stockage indisponible' }); }
+    }
     if (!body || !allowed(body.endpoint)) return reply(400, { error: 'adresse de notification refusée' });
     if (!env.VAPID_KEY) return reply(500, { error: 'secret VAPID_KEY absent' });
     try {
