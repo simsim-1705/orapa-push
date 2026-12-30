@@ -6,6 +6,8 @@ const SITE = 'https://simsim-1705.github.io';
 const HOSTS = ['fcm.googleapis.com', 'push.apple.com', 'push.services.mozilla.com', 'notify.windows.com'];
 const DELAY = 15000;
 const MAX_SUBS = 40;
+// Invitations : le serveur compose lui-même la phrase, aucun texte libre ne passe.
+const INVITES = { orapa: "une partie d'Orapa Mine", codenames: 'une partie de Codenames Duo', skyjo: 'un Skyjo', yams: 'un Yams' };
 const REMIND_HOUR = 20;
 
 const b64u = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -141,6 +143,13 @@ export default {
         if (old === null && (await env.KV.list({ prefix: 'sub:', limit: MAX_SUBS })).keys.length >= MAX_SUBS) return reply(429, { error: 'trop d\'abonnés' });
         if (old !== value) await env.KV.put(key, value);
         return reply(200, { ok: true });
+      }
+      if (body.invite) {
+        const s = record(body), what = INVITES[body.invite.game];
+        if (!s || !Object.hasOwn(INVITES, body.invite.game)) return reply(400, { error: 'demande incomplète' });
+        const name = String(body.invite.name || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20) || "Quelqu'un";
+        const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(`${name} vous propose ${what}.`, s.keys));
+        return reply(200, { ok: r.ok, status: r.status });
       }
       if (body.later) {
         ctx.waitUntil(new Promise(r => setTimeout(r, DELAY)).then(() => send(body.endpoint, env.VAPID_KEY)));
