@@ -9,6 +9,17 @@ const MAX_SUBS = 40;
 // Invitations : le serveur compose lui-même la phrase, aucun texte libre ne passe.
 const INVITES = { orapa: "une partie d'Orapa Mine", codenames: 'une partie de Codenames Duo', skyjo: 'un Skyjo', yams: 'un Yams' };
 const REMIND_HOUR = 20;
+// Tour de jeu : phrases fixes, où seuls le pseudo et le jeu changent.
+const AU = { orapa: 'à Orapa Mine', codenames: 'à Codenames Duo', skyjo: 'au Skyjo', yams: 'au Yams' };
+const DE = { orapa: "d'Orapa Mine", codenames: 'de Codenames Duo', skyjo: 'de Skyjo', yams: 'de Yams' };
+const TURNS = {
+  turn: (n, g) => `${n} a joué ${AU[g]}, à vous.`, end: (n, g) => `${n} a terminé la partie ${DE[g]}.`,
+  rematch: (n, g) => `${n} veut une revanche ${AU[g]}.`, start: (n, g) => `${n} a lancé la partie ${DE[g]}.`,
+  nudge: (n, g) => `${n} vous attend ${AU[g]}.`,
+};
+const person = v => String(v || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20) || "Quelqu'un";
+// Repère de la partie, pour que le toucher ouvre la bonne ; il ne désigne rien pour le serveur.
+const mark = id => /^[0-9a-f]{12}$/.test(id || '') ? '\n#' + id : '';
 
 const b64u = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
@@ -105,7 +116,7 @@ async function exchange(env, body, reply) {
   const key = 'move:' + id;
   if (action === 'moveGet') return reply(200, { ok: true, data: await env.KV.get(key) });
   if (action === 'moveDel') { await env.KV.delete(key); return reply(200, { ok: true }); }
-  if (!isBlob(data, 400000)) return reply(400, { error: 'contenu trop gros ou refusé' });
+  if (!isBlob(data, 2000000)) return reply(400, { error: 'contenu trop gros ou refusé' });
   await env.KV.put(key, data, { expirationTtl: 86400 });
   return reply(200, { ok: true });
 }
@@ -144,17 +155,23 @@ export default {
         if (old !== value) await env.KV.put(key, value);
         return reply(200, { ok: true });
       }
+      if (body.turn) {
+        const s = record(body), { game, kind } = body.turn;
+        if (!s || !Object.hasOwn(AU, game) || !Object.hasOwn(TURNS, kind)) return reply(400, { error: 'demande incomplète' });
+        const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(TURNS[kind](person(body.turn.name), game) + mark(body.turn.id), s.keys));
+        return reply(200, { ok: r.ok, status: r.status });
+      }
       if (body.chat) {
         const s = record(body);
         if (!s) return reply(400, { error: 'demande incomplète' });
-        const name = String(body.chat.name || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20) || "Quelqu'un";
-        const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(`${name} vous a écrit.`, s.keys));
+        const name = person(body.chat.name);
+        const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(`${name} vous a écrit.${mark(body.chat.id)}`, s.keys));
         return reply(200, { ok: r.ok, status: r.status });
       }
       if (body.invite) {
         const s = record(body), what = INVITES[body.invite.game];
         if (!s || !Object.hasOwn(INVITES, body.invite.game)) return reply(400, { error: 'demande incomplète' });
-        const name = String(body.invite.name || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20) || "Quelqu'un";
+        const name = person(body.invite.name);
         const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(`${name} vous propose ${what}.`, s.keys));
         return reply(200, { ok: r.ok, status: r.status });
       }
