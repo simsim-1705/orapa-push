@@ -144,6 +144,13 @@ export default {
         if (old !== value) await env.KV.put(key, value);
         return reply(200, { ok: true });
       }
+      if (body.chat) {
+        const s = record(body);
+        if (!s) return reply(400, { error: 'demande incomplète' });
+        const name = String(body.chat.name || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20) || "Quelqu'un";
+        const r = await send(s.endpoint, env.VAPID_KEY, await encrypt(`${name} vous a écrit.`, s.keys));
+        return reply(200, { ok: r.ok, status: r.status });
+      }
       if (body.invite) {
         const s = record(body), what = INVITES[body.invite.game];
         if (!s || !Object.hasOwn(INVITES, body.invite.game)) return reply(400, { error: 'demande incomplète' });
