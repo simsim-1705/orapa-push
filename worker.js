@@ -100,6 +100,7 @@ async function remind(env, now) {
 }
 
 // Duel, changement de téléphone, sauvegarde, classement : le serveur ne voit que des blocs chiffrés sous un identifiant secret.
+// Seul le tableau du jour est lisible.
 const isId = v => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
 const isBlob = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && /^[A-Za-z0-9_-]+$/.test(v);
 async function exchange(env, body, reply) {
@@ -134,6 +135,19 @@ async function exchange(env, body, reply) {
     await env.KV.put(now, data, { ...opt, metadata: { day: today } });
     return reply(200, { ok: true });
   }
+  // Tableau du jour d'Orapa : en clair, lu par tous les joueurs du site. Une ligne par téléphone, le premier résultat compte, le nom peut changer.
+  if (action === 'tabPut' || action === 'tabGet') {
+    if (!isDay(day) || !(Math.abs(Date.parse(day) - Date.now()) < 2 * 86400000)) return reply(400, { error: 'demande incomplète' });
+    const pre = `tab:${day}:`, mine = pre + id;
+    if (action === 'tabGet') {
+      const { keys } = await env.KV.list({ prefix: pre, limit: 300 });
+      return reply(200, { ok: true, rows: keys.filter(k => k.metadata).map(k => ({ ...k.metadata, moi: k.name === mine })) });
+    }
+    const int = v => Math.min(199, Math.max(0, v | 0)), old = (await env.KV.getWithMetadata(mine)).metadata;
+    const row = { ...(old || { s: !!body.solved, a: int(body.actions), r: int(body.rays), q: int(body.asks), f: int(body.faux) }), n: person(body.name) };
+    if (!old || old.n !== row.n) await env.KV.put(mine, '1', { expirationTtl: 3 * 86400, metadata: row });
+    return reply(200, { ok: true });
+  }
   const key = 'move:' + id;
   if (action === 'moveGet') return reply(200, { ok: true, data: await env.KV.get(key) });
   if (action === 'moveDel') { await env.KV.delete(key); return reply(200, { ok: true }); }
@@ -141,7 +155,7 @@ async function exchange(env, body, reply) {
   await env.KV.put(key, data, { expirationTtl: 86400 });
   return reply(200, { ok: true });
 }
-const EXCHANGES = ['duelPut', 'duelGet', 'movePut', 'moveGet', 'moveDel', 'semPut', 'semGet', 'gardePut', 'gardeGet', 'gardeDel'];
+const EXCHANGES = ['duelPut', 'duelGet', 'movePut', 'moveGet', 'moveDel', 'semPut', 'semGet', 'tabPut', 'tabGet', 'gardePut', 'gardeGet', 'gardeDel'];
 
 export default {
   // Deux passages par jour (18 h et 19 h UTC) : seul celui qui tombe à 20 h à Paris envoie, été comme hiver.
@@ -151,7 +165,7 @@ export default {
     const cors = { 'Access-Control-Allow-Origin': SITE, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' };
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...cors } });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV, partage: !!env.KV, garde: !!env.KV });
+    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV, partage: !!env.KV, garde: !!env.KV, tableau: !!env.KV });
     if (req.method !== 'POST' || origin !== SITE) return reply(403, { error: 'refusé' });
     let body; try { body = await req.json(); } catch (e) { return reply(400, { error: 'demande illisible' }); }
     if (body && EXCHANGES.includes(body.action)) {
