@@ -1,7 +1,8 @@
 // Serveur d'envoi des notifications (Worker Cloudflare).
 // Secret requis : VAPID_KEY (contenu de cle-secrete.txt). Stockage KV « KV » : seulement pour le rappel quotidien
 // (adresse de notification, clés de chiffrement du téléphone, dernier jour fait, série), et blocs chiffrés
-// sur le téléphone pour le duel du jour (8 jours) et le changement de téléphone (24 heures).
+// sur le téléphone pour le duel du jour (8 jours), le changement de téléphone (24 heures), la sauvegarde
+// automatique (180 jours après la dernière copie) et le classement de la semaine (21 jours).
 const SITE = 'https://simsim-1705.github.io';
 const HOSTS = ['fcm.googleapis.com', 'push.apple.com', 'push.services.mozilla.com', 'notify.windows.com'];
 const DELAY = 15000;
@@ -98,7 +99,7 @@ async function remind(env, now) {
   }
 }
 
-// Duel du jour et changement de téléphone : le serveur ne voit que des blocs chiffrés sous un identifiant secret.
+// Duel, changement de téléphone, sauvegarde, classement : le serveur ne voit que des blocs chiffrés sous un identifiant secret.
 const isId = v => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
 const isBlob = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && /^[A-Za-z0-9_-]+$/.test(v);
 async function exchange(env, body, reply) {
@@ -113,6 +114,26 @@ async function exchange(env, body, reply) {
     if (await env.KV.get(key) === null) await env.KV.put(key, data, { expirationTtl: 8 * 86400 });
     return reply(200, { ok: true });
   }
+  // Classement de la semaine : day est le lundi, chacun écrit sous sa place et lit celle des autres.
+  if (action === 'semPut' || action === 'semGet') {
+    if (!isDay(day) || !['host', 'guest', 'third'].includes(who)) return reply(400, { error: 'demande incomplète' });
+    const key = `sem:${id}:${day}:${who}`;
+    if (action === 'semGet') return reply(200, { ok: true, data: await env.KV.get(key) });
+    if (!isBlob(data, 1500)) return reply(400, { error: 'contenu refusé' });
+    if (await env.KV.get(key) !== data) await env.KV.put(key, data, { expirationTtl: 21 * 86400 });
+    return reply(200, { ok: true });
+  }
+  // Sauvegarde automatique : la copie du jour, et la dernière d'un jour précédent.
+  if (action === 'gardePut' || action === 'gardeGet' || action === 'gardeDel') {
+    const now = 'garde:' + id, before = 'garde-avant:' + id, opt = { expirationTtl: 180 * 86400 };
+    if (action === 'gardeGet') return reply(200, { ok: true, data: await env.KV.get(now), avant: await env.KV.get(before) });
+    if (action === 'gardeDel') { await env.KV.delete(now); await env.KV.delete(before); return reply(200, { ok: true }); }
+    if (!isBlob(data, 2000000)) return reply(400, { error: 'contenu trop gros ou refusé' });
+    const today = paris(new Date()).day, old = await env.KV.getWithMetadata(now);
+    if (old.value && (old.metadata || {}).day !== today) await env.KV.put(before, old.value, opt);
+    await env.KV.put(now, data, { ...opt, metadata: { day: today } });
+    return reply(200, { ok: true });
+  }
   const key = 'move:' + id;
   if (action === 'moveGet') return reply(200, { ok: true, data: await env.KV.get(key) });
   if (action === 'moveDel') { await env.KV.delete(key); return reply(200, { ok: true }); }
@@ -120,7 +141,7 @@ async function exchange(env, body, reply) {
   await env.KV.put(key, data, { expirationTtl: 86400 });
   return reply(200, { ok: true });
 }
-const EXCHANGES = ['duelPut', 'duelGet', 'movePut', 'moveGet', 'moveDel'];
+const EXCHANGES = ['duelPut', 'duelGet', 'movePut', 'moveGet', 'moveDel', 'semPut', 'semGet', 'gardePut', 'gardeGet', 'gardeDel'];
 
 export default {
   // Deux passages par jour (18 h et 19 h UTC) : seul celui qui tombe à 20 h à Paris envoie, été comme hiver.
@@ -130,7 +151,7 @@ export default {
     const cors = { 'Access-Control-Allow-Origin': SITE, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' };
     const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...cors } });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV, partage: !!env.KV });
+    if (req.method === 'GET') return reply(200, { ok: true, cle: !!env.VAPID_KEY, rappel: !!env.KV, partage: !!env.KV, garde: !!env.KV });
     if (req.method !== 'POST' || origin !== SITE) return reply(403, { error: 'refusé' });
     let body; try { body = await req.json(); } catch (e) { return reply(400, { error: 'demande illisible' }); }
     if (body && EXCHANGES.includes(body.action)) {
